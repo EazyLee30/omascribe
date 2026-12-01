@@ -27,7 +27,7 @@ Mac 芯片类型：苹果菜单 → 关于本机。所有安装包包含默认�
 
 ---
 
-{(ROOT/f'docs/releases/v{version}.md').read_text().removeprefix(f'# OmaScribe {version}').lstrip()}
+{(ROOT/f'docs/releases/v{version}.md').read_text(encoding='utf-8').removeprefix(f'# OmaScribe {version}').lstrip()}
 '''
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--version',required=True);p.add_argument('--output',required=True,type=pathlib.Path);a=p.parse_args();a.output.write_text(body(a.version),encoding='utf-8')
