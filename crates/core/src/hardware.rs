@@ -43,6 +43,52 @@ fn vendor_name(id: u32) -> &'static str {
         _ => "other",
     }
 }
+#[cfg(any(target_os = "windows", test))]
+struct WindowsAdapterRecord<'a> {
+    luid: (i32, u32),
+    description: &'a [u16],
+    vendor_id: u32,
+    device_id: u32,
+    driver_version: Option<String>,
+    dedicated_memory_bytes: u64,
+    shared_memory_bytes: u64,
+    budget_bytes: Option<u64>,
+}
+
+/// Build a Windows `GpuDevice` from DXGI fields and an LUID-matched topology query.
+/// Dedicated VRAM size is not used as an integrated/discrete heuristic because UMA
+/// adapters (e.g. 1-2 GiB AMD Ryzen carve-outs) report large dedicated segments.
+#[cfg(any(target_os = "windows", test))]
+fn windows_device(
+    record: WindowsAdapterRecord<'_>,
+    query_integrated: impl FnOnce(i32, u32) -> Option<bool>,
+) -> GpuDevice {
+    let end = record
+        .description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(record.description.len());
+    let name = String::from_utf16_lossy(&record.description[..end])
+        .trim()
+        .to_owned();
+    let (high, low) = record.luid;
+    GpuDevice {
+        local_id: format!("{:08x}:{:08x}", high as u32, low),
+        name,
+        vendor: vendor_name(record.vendor_id).into(),
+        vendor_id: record.vendor_id,
+        device_id: record.device_id,
+        driver: None,
+        driver_version: record.driver_version,
+        dedicated_memory_bytes: Some(record.dedicated_memory_bytes),
+        shared_memory_bytes: Some(record.shared_memory_bytes),
+        budget_bytes: record.budget_bytes,
+        budget_source: record
+            .budget_bytes
+            .map(|_| "dxgi_probe_process_budget".into()),
+        integrated: query_integrated(high, low),
+    }
+}
 fn unavailable(reason: &str) -> GpuInventory {
     GpuInventory {
         schema: 1,
@@ -218,14 +264,98 @@ fn cuda_driver_version() -> Option<i32> {
 }
 
 #[cfg(target_os = "windows")]
+struct LoadedLibrary(windows::Win32::Foundation::HMODULE);
+
+#[cfg(target_os = "windows")]
+impl Drop for LoadedLibrary {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned module handle from `LoadLibraryExW`.
+        unsafe {
+            let _ = windows::Win32::Foundation::FreeLibrary(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct DxCore {
+    // Field drop order is declaration order: release the COM factory before unloading dxcore.dll.
+    factory: windows::Win32::Graphics::DXCore::IDXCoreAdapterFactory,
+    _library: LoadedLibrary,
+}
+
+#[cfg(target_os = "windows")]
+impl DxCore {
+    fn load() -> Option<Self> {
+        use std::ffi::c_void;
+        use windows::{
+            core::{s, w, Interface, GUID, HRESULT},
+            Win32::{
+                Graphics::DXCore::IDXCoreAdapterFactory,
+                System::LibraryLoader::{
+                    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+                },
+            },
+        };
+        // Load dxcore.dll dynamically so older Windows 10 builds without DXCore still run
+        // and leave `integrated` as `None` instead of failing at process startup.
+        unsafe {
+            let library = LoadedLibrary(
+                LoadLibraryExW(w!("dxcore.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?,
+            );
+            let entry = GetProcAddress(library.0, s!("DXCoreCreateAdapterFactory"))?;
+            let create_factory: unsafe extern "system" fn(
+                *const GUID,
+                *mut *mut c_void,
+            ) -> HRESULT = std::mem::transmute(entry);
+            let mut raw = std::ptr::null_mut();
+            if create_factory(&IDXCoreAdapterFactory::IID, &mut raw).is_err() || raw.is_null() {
+                return None;
+            }
+            let factory = IDXCoreAdapterFactory::from_raw(raw);
+            Some(Self {
+                factory,
+                _library: library,
+            })
+        }
+    }
+
+    fn is_integrated(&self, luid: &windows::Win32::Foundation::LUID) -> Option<bool> {
+        use std::ffi::c_void;
+        use windows::Win32::Graphics::DXCore::{IDXCoreAdapter, IsIntegrated};
+        unsafe {
+            let adapter: IDXCoreAdapter = self.factory.GetAdapterByLuid(luid).ok()?;
+            if !adapter.IsPropertySupported(IsIntegrated) {
+                return None;
+            }
+            if adapter.GetPropertySize(IsIntegrated).ok()? != std::mem::size_of::<u8>() {
+                return None;
+            }
+            let mut value: u8 = 0;
+            adapter
+                .GetProperty(
+                    IsIntegrated,
+                    std::mem::size_of::<u8>(),
+                    std::ptr::from_mut(&mut value).cast::<c_void>(),
+                )
+                .ok()?;
+            Some(value != 0)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn windows_inventory() -> GpuInventory {
-    use windows::{core::Interface, Win32::Graphics::Dxgi::*};
+    use windows::{
+        core::Interface,
+        Win32::{Foundation::LUID, Graphics::Dxgi::*},
+    };
     let mut devices = vec![];
     // All COM interfaces are scoped to this helper invocation and released by RAII.
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
             return unavailable("dxgi_unavailable");
         };
+        let dxcore = DxCore::load();
         for index in 0..32 {
             let adapter = match factory.EnumAdapters1(index) {
                 Ok(adapter) => adapter,
@@ -238,11 +368,6 @@ fn windows_inventory() -> GpuInventory {
             if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
                 continue;
             }
-            let end = desc
-                .Description
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(desc.Description.len());
             let mut memory = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             let budget = adapter.cast::<IDXGIAdapter3>().ok().and_then(|a| {
                 a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut memory)
@@ -253,23 +378,26 @@ fn windows_inventory() -> GpuInventory {
                 .CheckInterfaceSupport(&IDXGIDevice::IID)
                 .ok()
                 .map(|version| version.to_string());
-            devices.push(GpuDevice {
-                local_id: format!(
-                    "{:08x}:{:08x}",
-                    desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart
-                ),
-                name: String::from_utf16_lossy(&desc.Description[..end]),
-                vendor: vendor_name(desc.VendorId).into(),
-                vendor_id: desc.VendorId,
-                device_id: desc.DeviceId,
-                driver: None,
-                driver_version,
-                dedicated_memory_bytes: Some(desc.DedicatedVideoMemory as u64),
-                shared_memory_bytes: Some(desc.SharedSystemMemory as u64),
-                budget_bytes: budget,
-                budget_source: budget.map(|_| "dxgi_probe_process_budget".into()),
-                integrated: None,
-            });
+            devices.push(windows_device(
+                WindowsAdapterRecord {
+                    luid: (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart),
+                    description: &desc.Description,
+                    vendor_id: desc.VendorId,
+                    device_id: desc.DeviceId,
+                    driver_version,
+                    dedicated_memory_bytes: desc.DedicatedVideoMemory as u64,
+                    shared_memory_bytes: desc.SharedSystemMemory as u64,
+                    budget_bytes: budget,
+                },
+                |high, low| {
+                    dxcore.as_ref().and_then(|core| {
+                        core.is_integrated(&LUID {
+                            LowPart: low,
+                            HighPart: high,
+                        })
+                    })
+                },
+            ));
         }
     }
     GpuInventory {
@@ -350,5 +478,67 @@ mod tests {
             "unavailable"
         );
         Ok(())
+    }
+    #[test]
+    fn windows_adapter_topology_matches_luid_and_preserves_uma_and_unknown() {
+        let utf16 = |text: &str| {
+            let mut raw: Vec<u16> = text.encode_utf16().collect();
+            raw.extend([0, 0]);
+            raw
+        };
+        let topology = |high: i32, low: u32| match (high, low) {
+            (0, 0x1001) | (0, 0x1002) | (0, 0x1003) => Some(true),
+            (0, 0x2001) => Some(false),
+            _ => None,
+        };
+        let make = |luid: (i32, u32), name: &str, vendor_id: u32, dedicated: u64| {
+            let desc = utf16(name);
+            windows_device(
+                WindowsAdapterRecord {
+                    luid,
+                    description: &desc,
+                    vendor_id,
+                    device_id: 0x1234,
+                    driver_version: Some("31.0.15.0".into()),
+                    dedicated_memory_bytes: dedicated,
+                    shared_memory_bytes: 8002 << 20,
+                    budget_bytes: Some(dedicated),
+                },
+                topology,
+            )
+        };
+
+        // 128 MiB Iris Xe (with padded DXGI description) and 1 GiB / 2 GiB AMD UMA
+        // carve-outs must all be classified from LUID topology, never by VRAM size.
+        let iris = make(
+            (0, 0x1001),
+            "Intel(R) Iris(R) Xe Graphics   ",
+            0x8086,
+            128 << 20,
+        );
+        assert_eq!(iris.local_id, "00000000:00001001");
+        assert_eq!(iris.name, "Intel(R) Iris(R) Xe Graphics");
+        assert_eq!(iris.integrated, Some(true));
+
+        let amd_uma_1g = make((0, 0x1002), "AMD Radeon(TM) Graphics", 0x1002, 1 << 30);
+        assert_eq!(amd_uma_1g.integrated, Some(true));
+
+        let amd_uma_2g = make((0, 0x1003), "AMD Radeon(TM) Graphics", 0x1002, 2 << 30);
+        assert_eq!(amd_uma_2g.integrated, Some(true));
+
+        let rtx = make(
+            (0, 0x2001),
+            "NVIDIA GeForce RTX 3060 Laptop GPU",
+            0x10de,
+            5994 << 20,
+        );
+        assert_eq!(rtx.integrated, Some(false));
+
+        // When DXCore is unavailable or does not report IsIntegrated, retain `None`
+        // regardless of dedicated memory size.
+        for dedicated in [128 << 20, 1 << 30, 2 << 30, 5994 << 20] {
+            let unknown = make((0, 0x3001), "Unknown Adapter", 0x1002, dedicated);
+            assert_eq!(unknown.integrated, None);
+        }
     }
 }

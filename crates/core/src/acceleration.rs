@@ -461,24 +461,51 @@ pub(crate) fn offloaded(log: &str) -> bool {
         .unwrap()
         .is_match(log)
 }
-fn choose_device(listing: &str, backend: Backend, required_mib: u64) -> Result<String> {
+fn device_tier(name: &str, devices: &[crate::hardware::GpuDevice]) -> u8 {
+    let name = name.trim();
+    let mut discrete = false;
+    let mut integrated = false;
+    for device in devices.iter().filter(|d| d.name.trim() == name) {
+        match device.integrated {
+            Some(false) => discrete = true,
+            Some(true) => integrated = true,
+            None => {}
+        }
+    }
+    match (discrete, integrated) {
+        (true, false) => 2,
+        (false, true) => 0,
+        _ => 1,
+    }
+}
+fn choose_device(
+    listing: &str,
+    backend: Backend,
+    required_mib: u64,
+    devices: &[crate::hardware::GpuDevice],
+) -> Result<String> {
     let prefix = match backend {
         Backend::Cuda => "CUDA",
         Backend::Vulkan => "Vulkan",
         _ => bail!("Unsupported GPU device"),
     };
-    let pattern =
-        regex::Regex::new(r"^\s*([A-Za-z]+[0-9]+):.*\([0-9]+ MiB, ([0-9]+) MiB free\)\s*$")?;
+    let pattern = regex::Regex::new(
+        r"^\s*([A-Za-z]+[0-9]+):\s*(.*?)\s*\([0-9]+ MiB, ([0-9]+) MiB free\)\s*$",
+    )?;
     listing
         .lines()
         .filter_map(|line| pattern.captures(line))
         .filter_map(|c| {
             let id = c[1].to_string();
-            let free = c[2].parse::<u64>().ok()?;
-            (id.starts_with(prefix) && free >= required_mib).then_some((free, id))
+            let free = c[3].parse::<u64>().ok()?;
+            // Vulkan lists a hybrid laptop's iGPU (and software ICDs) with shared
+            // system memory, which can exceed a discrete GPU's free VRAM.
+            // Prefer known discrete (2) > unknown/unmatched (1) > known integrated (0).
+            let tier = device_tier(&c[2], devices);
+            (id.starts_with(prefix) && free >= required_mib).then_some((tier, free, id))
         })
         .max()
-        .map(|(_, id)| id)
+        .map(|(_, _, id)| id)
         .context("No compatible GPU with enough free memory; CPU remains available")
 }
 fn trial(engine: &Arc<Engine>, prefs: &Preferences, spec: &LaunchSpec) -> Result<Trial> {
@@ -686,11 +713,8 @@ fn verify(engine: &Arc<Engine>, id: &str, version: &str) -> Result<Report> {
     components::verify_component_files(&component, &directory, &engine.note_cancel)?;
     let kind = backend(&component)?;
     let selectors = SelectorEnv::capture(kind);
-    if kind == Backend::Cuda
-        && crate::hardware::detect(&engine.root, &engine.runtime_dir)
-            .cuda_driver_version
-            .is_some_and(|v| v < 12000)
-    {
+    let inventory = crate::hardware::detect(&engine.root, &engine.runtime_dir);
+    if kind == Backend::Cuda && inventory.cuda_driver_version.is_some_and(|v| v < 12000) {
         bail!("The installed NVIDIA driver does not support CUDA 12. Update the NVIDIA driver or test the Vulkan component; CPU remains available.");
     }
     let mut command = device_list_command(&directory, &component.entrypoint, kind, &selectors)?;
@@ -698,7 +722,12 @@ fn verify(engine: &Arc<Engine>, id: &str, version: &str) -> Result<Report> {
     let required = crate::models::model(&prefs.llm_model)?.memory_mib
         + u64::from(prefs.context_size.saturating_sub(2048)) / 4
         + 256;
-    let device = choose_device(&String::from_utf8(listing)?, kind, required)?;
+    let device = choose_device(
+        &String::from_utf8(listing)?,
+        kind,
+        required,
+        &inventory.devices,
+    )?;
     // Retain the exact compared CPU runtime through both trials, not just its path.
     let baseline = CpuBaseline::observe(engine, true)?;
     let key = binding(engine, &prefs, &component, &directory, &device, &selectors)?;
@@ -2380,13 +2409,54 @@ mod tests {
         }
         Ok(())
     }
+    fn test_gpu(name: &str, integrated: Option<bool>) -> crate::hardware::GpuDevice {
+        crate::hardware::GpuDevice {
+            local_id: "00000000:00000001".into(),
+            name: name.into(),
+            vendor: "other".into(),
+            vendor_id: 0,
+            device_id: 0,
+            driver: None,
+            driver_version: None,
+            dedicated_memory_bytes: None,
+            shared_memory_bytes: None,
+            budget_bytes: None,
+            budget_source: None,
+            integrated,
+        }
+    }
     #[test]
     fn device_selection_requires_real_backend_free_memory_and_offload() -> Result<()> {
         let listing = "Available devices:\n CUDA0: GTX (4096 MiB, 3500 MiB free)\n CUDA1: Another (8192 MiB, 7000 MiB free)\n Vulkan0: AMD (8192 MiB, 6000 MiB free)\n";
-        assert_eq!(choose_device(listing, Backend::Cuda, 4000)?, "CUDA1");
-        assert_eq!(choose_device(listing, Backend::Vulkan, 2000)?, "Vulkan0");
-        assert!(choose_device(listing, Backend::Cuda, 9000).is_err());
-        assert!(choose_device("CUDA0: unknown memory", Backend::Cuda, 2000).is_err());
+        assert_eq!(choose_device(listing, Backend::Cuda, 4000, &[])?, "CUDA1");
+        assert_eq!(
+            choose_device(listing, Backend::Vulkan, 2000, &[])?,
+            "Vulkan0"
+        );
+        assert!(choose_device(listing, Backend::Cuda, 9000, &[]).is_err());
+        assert!(choose_device("CUDA0: unknown memory", Backend::Cuda, 2000, &[]).is_err());
+        assert!(choose_device(listing, Backend::Cpu, 2000, &[]).is_err());
+        assert!(choose_device("Available devices:\n", Backend::Vulkan, 2000, &[]).is_err());
+        // Actual `--list-devices` output on an RTX 3060 Laptop / Iris Xe hybrid laptop.
+        let hybrid = "Available devices:\n  Vulkan0: NVIDIA GeForce RTX 3060 Laptop GPU (5994 MiB, 5226 MiB free)\n  Vulkan1: Intel(R) Iris(R) Xe Graphics (8002 MiB, 7346 MiB free)\n";
+        let hybrid_devices = [
+            test_gpu("NVIDIA GeForce RTX 3060 Laptop GPU", Some(false)),
+            test_gpu("Intel(R) Iris(R) Xe Graphics", Some(true)),
+        ];
+        assert_eq!(
+            choose_device(hybrid, Backend::Vulkan, 2000, &[])?,
+            "Vulkan1"
+        );
+        assert_eq!(
+            choose_device(hybrid, Backend::Vulkan, 2000, &hybrid_devices)?,
+            "Vulkan0"
+        );
+        // The iGPU remains a candidate when the discrete GPU cannot fit the model.
+        assert_eq!(
+            choose_device(hybrid, Backend::Vulkan, 6000, &hybrid_devices)?,
+            "Vulkan1"
+        );
+        assert!(choose_device(hybrid, Backend::Vulkan, 9000, &hybrid_devices).is_err());
         assert!(!offloaded("offloaded 0/29 layers to GPU"));
         assert!(offloaded("llama_model_load: offloaded 29/29 layers to GPU"));
         assert!(!correct_facts(
@@ -2405,6 +2475,90 @@ mod tests {
         assert_eq!(
             gpu_buffers("CUDA device found, no memory measurement"),
             None
+        );
+        Ok(())
+    }
+    #[test]
+    fn choose_device_ranks_discrete_above_unknown_and_integrated_devices() -> Result<()> {
+        // Hybrid AMD 2 GiB UMA iGPU listed before discrete GPU.
+        let amd_hybrid = "Available devices:\r\n  Vulkan0: AMD Radeon(TM) Graphics (8192 MiB, 7600 MiB free)\r\n  Vulkan1: NVIDIA GeForce RTX 3060 Laptop GPU (5994 MiB, 5226 MiB free)\r\n";
+        let amd_devices = [
+            test_gpu("AMD Radeon(TM) Graphics", Some(true)),
+            test_gpu("NVIDIA GeForce RTX 3060 Laptop GPU", Some(false)),
+        ];
+        assert_eq!(
+            choose_device(amd_hybrid, Backend::Vulkan, 2000, &amd_devices)?,
+            "Vulkan1"
+        );
+
+        // Known discrete GPU beats an unmatched software Vulkan ICD (e.g. llvmpipe)
+        // or an iGPU whose Vulkan name differs slightly from DXGI.
+        let with_sw = "Available devices:\n  Vulkan0: NVIDIA GeForce RTX 3060 Laptop GPU (5994 MiB, 5226 MiB free)\n  Vulkan1: llvmpipe (LLVM 19.1.7, 256 bits) (16384 MiB, 14000 MiB free)\n";
+        let only_dgpu = [test_gpu("NVIDIA GeForce RTX 3060 Laptop GPU", Some(false))];
+        assert_eq!(
+            choose_device(with_sw, Backend::Vulkan, 2000, &only_dgpu)?,
+            "Vulkan0"
+        );
+
+        // Unmatched discrete GPU still beats a confirmed integrated GPU.
+        let only_igpu = [test_gpu("AMD Radeon(TM) Graphics", Some(true))];
+        assert_eq!(
+            choose_device(amd_hybrid, Backend::Vulkan, 2000, &only_igpu)?,
+            "Vulkan1"
+        );
+
+        // iGPU-only host still selects the integrated GPU.
+        let igpu_only =
+            "Available devices:\n  Vulkan0: AMD Radeon(TM) Graphics (8192 MiB, 7000 MiB free)\n";
+        assert_eq!(
+            choose_device(igpu_only, Backend::Vulkan, 2000, &only_igpu)?,
+            "Vulkan0"
+        );
+
+        // Multi-dGPU chooses the discrete GPU with the most free memory over an iGPU.
+        let multi = "Available devices:\n  Vulkan0: NVIDIA GeForce RTX 3060 (5994 MiB, 5226 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 4090 (24564 MiB, 22000 MiB free)\n  Vulkan2: Intel(R) Iris(R) Xe Graphics (32000 MiB, 30000 MiB free)\n";
+        let multi_devices = [
+            test_gpu("NVIDIA GeForce RTX 3060", Some(false)),
+            test_gpu("NVIDIA GeForce RTX 4090", Some(false)),
+            test_gpu("Intel(R) Iris(R) Xe Graphics", Some(true)),
+        ];
+        assert_eq!(
+            choose_device(multi, Backend::Vulkan, 2000, &multi_devices)?,
+            "Vulkan1"
+        );
+
+        // Duplicate DXGI adapter entries (e.g. indirect display with None + real discrete)
+        // and trailing spaces in DXGI descriptions still classify accurately.
+        let dup_and_padded = [
+            test_gpu("NVIDIA GeForce RTX 3060 Laptop GPU", None),
+            test_gpu("NVIDIA GeForce RTX 3060 Laptop GPU", Some(false)),
+            test_gpu("AMD Radeon(TM) Graphics   ", Some(true)),
+        ];
+        assert_eq!(
+            choose_device(amd_hybrid, Backend::Vulkan, 2000, &dup_and_padded)?,
+            "Vulkan1"
+        );
+
+        // Unknown topology (e.g. Linux or older Windows without DXCore) falls back
+        // to pure free-memory ordering.
+        let all_unknown = [
+            test_gpu("AMD Radeon(TM) Graphics", None),
+            test_gpu("NVIDIA GeForce RTX 3060 Laptop GPU", None),
+        ];
+        assert_eq!(
+            choose_device(amd_hybrid, Backend::Vulkan, 2000, &all_unknown)?,
+            "Vulkan0"
+        );
+
+        // Conflicting integrated flags for the same name fall back to unknown tier.
+        let conflicting = [
+            test_gpu("AMD Radeon(TM) Graphics", Some(true)),
+            test_gpu("AMD Radeon(TM) Graphics", Some(false)),
+            test_gpu("NVIDIA GeForce RTX 3060 Laptop GPU", None),
+        ];
+        assert_eq!(
+            choose_device(amd_hybrid, Backend::Vulkan, 2000, &conflicting)?,
+            "Vulkan0"
         );
         Ok(())
     }
