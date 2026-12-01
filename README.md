@@ -144,7 +144,7 @@ See the [hardware test report](docs/BENCHMARKS.md) and [reproduction guide](docs
 
 Current boundaries:
 
-- Microphone capture and file import; no system-audio mixer yet. Optional local speaker separation runs after transcription (up to two hours).
+- Microphone capture and file import across all platforms; Linux (PipeWire) also supports system playback and microphone + system audio mixing (macOS/Windows do not include a built-in system-audio mixer yet). Optional local speaker separation runs after transcription (up to two hours).
 - Mandarin/English ASR is a small, older model. Names, far-field speech, overlap, and code-switching need your own evaluation.
 - Names in notes and enabled glossary terms guide local recognition and supported spelling corrections as well as note retrieval. Raw ASR history and human edits are preserved; unintelligible fragments are not replaced with an unspoken note word.
 - Small-model writing can omit facts or misread a correction. Generated paragraphs need review; edited paragraphs are never automatically rewritten.

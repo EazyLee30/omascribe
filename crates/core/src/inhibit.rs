@@ -31,12 +31,11 @@ pub struct Inhibitor {
 }
 
 #[cfg(target_os = "linux")]
-fn spawn() -> Option<Child> {
+fn spawn_with(mut has_env: impl FnMut(&str) -> bool) -> Option<Child> {
     // Only an active graphical session has anything to inhibit. Without a
     // session bus (headless CI, SSH, container) systemd-inhibit still runs but
     // holds nothing, so skip the process entirely.
-    let session = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
-        || std::env::var_os("XDG_SESSION_ID").is_some();
+    let session = has_env("DBUS_SESSION_BUS_ADDRESS") || has_env("XDG_SESSION_ID");
     if !session {
         return None;
     }
@@ -56,7 +55,6 @@ fn spawn() -> Option<Child> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
         let parent = std::process::id() as i32;
@@ -74,9 +72,50 @@ fn spawn() -> Option<Child> {
     command.spawn().ok()
 }
 
+#[cfg(target_os = "linux")]
+fn spawn() -> Option<Child> {
+    spawn_with(|key| std::env::var_os(key).is_some())
+}
+
 #[cfg(not(target_os = "linux"))]
 fn spawn() -> Option<Child> {
     None
+}
+
+#[cfg(target_os = "linux")]
+fn terminate(child: &mut Child) -> Option<std::process::ExitStatus> {
+    if let Ok(Some(status)) = child.try_wait() {
+        return Some(status);
+    }
+    // Ask systemd-inhibit to exit gracefully first so it can terminate its
+    // child `sleep infinity` on older systemd releases without PDEATHSIG.
+    if let Ok(pid) = i32::try_from(child.id()) {
+        if pid > 0 {
+            // SAFETY: `child` has not been reaped yet, so its PID still belongs
+            // to this owned child process.
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    child.wait().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn terminate(child: &mut Child) -> Option<std::process::ExitStatus> {
+    let _ = child.kill();
+    child.wait().ok()
 }
 
 impl Inhibitor {
@@ -88,6 +127,13 @@ impl Inhibitor {
             released: Arc::new(AtomicBool::new(false)),
         }
     }
+    #[cfg(all(test, target_os = "linux"))]
+    fn acquire_with(has_env: impl FnMut(&str) -> bool) -> Self {
+        Self {
+            child: spawn_with(has_env),
+            released: Arc::new(AtomicBool::new(false)),
+        }
+    }
     /// True when a live inhibitor is actually held.
     pub fn held(&self) -> bool {
         self.child.is_some() && !self.released.load(Ordering::SeqCst)
@@ -96,8 +142,7 @@ impl Inhibitor {
     pub fn release(&mut self) {
         self.released.store(true, Ordering::SeqCst);
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = terminate(&mut child);
         }
     }
 }
@@ -127,21 +172,45 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn headless_sessions_do_not_spawn_a_child() {
-        // The test runner normally has no session bus. Never assert on the
-        // inverse: a developer box running tests inside their session can.
-        let previous = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
-        let previous_id = std::env::var_os("XDG_SESSION_ID");
-        std::env::remove_var("DBUS_SESSION_BUS_ADDRESS");
-        std::env::remove_var("XDG_SESSION_ID");
-        let inhibitor = Inhibitor::acquire();
-        let held = inhibitor.held();
-        if let Some(value) = previous {
-            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", value);
-        }
-        if let Some(value) = previous_id {
-            std::env::set_var("XDG_SESSION_ID", value);
-        }
-        assert!(!held, "a session-less process must not hold an inhibitor");
+        let inhibitor = Inhibitor::acquire_with(|_| false);
+        assert!(
+            !inhibitor.held(),
+            "a session-less process must not hold an inhibitor"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn release_terminates_child_gracefully_before_sigkill() {
+        use std::io::Read;
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut graceful = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep fixture");
+        let status = terminate(&mut graceful).expect("reap graceful child");
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+
+        let mut stubborn = Command::new("sh")
+            .args(["-c", "trap '' TERM; printf ready; exec sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sigterm-ignoring fixture");
+        let mut ready = [0u8; 5];
+        stubborn
+            .stdout
+            .take()
+            .expect("captured stdout")
+            .read_exact(&mut ready)
+            .expect("child signalled readiness");
+        let status = terminate(&mut stubborn).expect("reap stubborn child");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
     }
 
     /// The hold must actually reach logind, and releasing it must not leave a

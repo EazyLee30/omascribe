@@ -14,7 +14,7 @@ use std::{
     io::Read,
     path::Path,
     process::Command,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -457,8 +457,9 @@ pub(crate) fn with_cpu_fallback<T>(
     result
 }
 pub(crate) fn offloaded(log: &str) -> bool {
-    regex::Regex::new(r"offloaded [1-9][0-9]*/[0-9]+ layers to GPU")
-        .unwrap()
+    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    PATTERN
+        .get_or_init(|| regex::Regex::new(r"offloaded [1-9][0-9]*/[0-9]+ layers to GPU").unwrap())
         .is_match(log)
 }
 fn device_tier(name: &str, devices: &[crate::hardware::GpuDevice]) -> u8 {

@@ -959,8 +959,12 @@ fn force_after_grace(stop: &Mutex<StopState>, pid: u32, now: Instant) -> bool {
 
 fn force_stopped_process(pid: u32) {
     #[cfg(unix)]
-    unsafe {
-        libc::kill(pid as i32, libc::SIGKILL);
+    if let Ok(pid) = i32::try_from(pid) {
+        if pid > 0 {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
     }
     #[cfg(windows)]
     crate::platform::stop_process(pid, false); // Windows already uses taskkill /F.
