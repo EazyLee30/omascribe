@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+npm run format:check
+npm run build
+cargo fmt --all --check
+cargo test --workspace --locked
+python3 -m unittest discover -s tests -p 'test_*.py'
